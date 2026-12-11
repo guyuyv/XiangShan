@@ -30,6 +30,7 @@ import xiangshan.backend.datapath.RdConfig._
 import xiangshan.backend.datapath.WakeUpConfig
 import xiangshan.backend.datapath.WbConfig._
 import xiangshan.backend.exu.ExeUnitParams
+import xiangshan.backend.fu.FuConfig
 import xiangshan.backend.fu.FuConfig._
 import xiangshan.backend.issue._
 import xiangshan.backend.regfile._
@@ -327,111 +328,97 @@ case class XSCoreParameters
   val RegCacheSize = IntRegCacheSize + MemRegCacheSize
   val RegCacheIdxWidth = log2Up(RegCacheSize)
 
-  val intSchdParams = {
+  // Each EXU owns its RF wiring; the issue queues below only group EXUs.
+  private object intExu {
     implicit val schdType: SchedulerType = IntScheduler()
+
+    private def alu(lane: Int, src1: IntRD, fus: Seq[FuConfig], extraWb: Seq[FpWB] = Nil) =
+      ExeUnitParams(s"ALU$lane", AluCfg +: fus, IntWB(lane, 0) +: extraWb,
+        Seq(Seq(IntRD(2 * lane, 0)), Seq(src1)), copyWakeupOut = true, copyDistance = 2)
+
+    val alu0 = alu(0, IntRD(1, 0), Seq(CsrCfg, FenceCfg, LinkCfg))
+    val alu1 = alu(1, IntRD(3, 0), Seq(DivCfg))
+    val alu2 = alu(2, IntRD(5, 0), Seq(I2fCfg), extraWb = Seq(FpWB(0, 1)))
+    // VSetCfg also uses the VL ports.
+    val alu3 = ExeUnitParams("ALU3", Seq(AluCfg, BkuCfg, VSetCfg),
+      Seq(IntWB(3, 0)), Seq(Seq(IntRD(6, 0)), Seq(IntRD(7, 1))), copyWakeupOut = true, copyDistance = 2,
+      vlRD = VlRD(9, 0), vlWB = VlWB(intSchdVlWbPort, 0))
+    val alu4 = alu(4, IntRD(9, 1), Seq(MulCfg))
+    val alu5 = alu(5, IntRD(11, 1), Seq(MulCfg))
+
+    private def bju(lane: Int, src0Port: Int, src1Port: Int) = ExeUnitParams(s"BJU$lane", Seq(BrhCfg, NJmpCfg),
+      Nil, Seq(Seq(IntRD(src0Port, 1)), Seq(IntRD(src1Port, 2))))
+
+    val bju0 = bju(0, src0Port = 1, src1Port = 7)
+    val bju1 = bju(1, src0Port = 3, src1Port = 9)
+    val bju2 = bju(2, src0Port = 5, src1Port = 11)
+
+    private def ldu(lane: Int, intRdPort: Int) = ExeUnitParams(s"LDU$lane", Seq(LduCfg),
+      Seq(IntWB(6 + lane, 0), FpWB(4 + lane, 0), VfWB(lane, 0)), Seq(Seq(IntRD(intRdPort, 0))),
+      copyWakeupOut = true, copyDistance = 2,
+      vlRD = VlRD(4 + lane, 0), v0WB = V0WB(4 + lane, 0), v0RD = V0RD(4 + lane, 0))
+
+    val ldu0 = ldu(0, intRdPort = 7)
+    val ldu1 = ldu(1, intRdPort = 9)
+    val ldu2 = ldu(2, intRdPort = 11)
+
+    val sta0 = ExeUnitParams("STA0", Seq(StaCfg, MouCfg), Seq(FakeIntWB()), Seq(Seq(IntRD(6, 1))),
+      vlRD = VlRD(7, 0), v0RD = V0RD(7, 0))
+    val sta1 = ExeUnitParams("STA1", Seq(StaCfg, MouCfg), Seq(FakeIntWB()), Seq(Seq(IntRD(8, 1))),
+      vlRD = VlRD(8, 0), v0RD = V0RD(8, 0))
+    val std0 = ExeUnitParams("STD0", Seq(StdCfg, MoudCfg), Seq(), Seq(Seq(IntRD(0, 1), FpRD(12, 0))))
+    val std1 = ExeUnitParams("STD1", Seq(StdCfg, MoudCfg), Seq(), Seq(Seq(IntRD(2, 1), FpRD(13, 0))))
+  }
+
+  private object fpExu {
+    implicit val schdType: SchedulerType = FpScheduler()
+
+    private def fex(lane: Int, extraFus: Seq[FuConfig] = Nil, extraWb: Seq[IntWB] = Nil) =
+      ExeUnitParams(s"FEX$lane", Seq(FaluCfg, FmulCfg) ++ extraFus, FpWB(lane, 0) +: extraWb,
+        Seq.tabulate(3)(src => Seq(FpRD(3 * lane + src, 0))))
+
+    // FcmpCfg and FcvtCfg share an EXU because both write the integer register file.
+    val fex0 = fex(0, Seq(FcvtCfg, FcmpCfg), extraWb = Seq(IntWB(3, 1)))
+    val fex1 = fex(1, Seq(FdivCfg))
+    val fex2 = fex(2, Seq(FdivCfg))
+    val fex3 = fex(3)
+  }
+
+  private object vecExu {
+    implicit val schdType: SchedulerType = VecScheduler()
+
+    private def vfex(lane: Int, extraFus: Seq[FuConfig], fpSrc0: Option[FpRD] = None, extraWb: Seq[PregWB] = Nil) = {
+      val first = 3 * lane
+      ExeUnitParams(s"VFEX$lane", VialuCfg +: extraFus, VfWB(3 + lane, 0) +: extraWb,
+        Seq(VfRD(first, 0) +: fpSrc0.toList, Seq(VfRD(first + 1, 0)), Seq(VfRD(first + 2, 0))),
+        vlRD = VlRD(lane, 0), v0WB = V0WB(lane, 0), v0RD = V0RD(lane, 0))
+    }
+
+    val vfex0 = vfex(0, Seq(VimacCfg, VmoveCfg, VfcvtCfg, VfmacCfg), fpSrc0 = Some(FpRD(12, 1)),
+      extraWb = Seq(IntWB(4, 1), FpWB(6, 0)))
+    val vfex1 = vfex(1, Seq(VidivCfg, VfmacCfg, VfdivCfg), fpSrc0 = Some(FpRD(13, 1)))
+    val vfex2 = vfex(2, Nil)
+    val vfex3 = vfex(3, Nil)
+    val vstd0 = ExeUnitParams("VSTD0", Seq(VStdCfg), Seq(), Seq(Seq(VfRD(12, 0))))
+    val vstd1 = ExeUnitParams("VSTD1", Seq(VStdCfg), Seq(), Seq(Seq(VfRD(13, 0))))
+  }
+
+  val intSchdParams = {
+    import intExu._
     SchdBlockParams(Seq(
-      IssueBlockParams(Seq(
-        ExeUnitParams("ALU0", Seq(AluCfg, CsrCfg, FenceCfg, LinkCfg), Seq(IntWB(port = 0, 0)), Seq(Seq(IntRD(0, 0)), Seq(IntRD(1, 0))), true, 2),
-        ExeUnitParams("BJU0", Seq(BrhCfg, NJmpCfg), Seq(), Seq(Seq(IntRD(1, 1)), Seq(IntRD(7, 2))))
-      ), numEntries = 18, numEnq = 2, numComp = 10),
-      IssueBlockParams(Seq(
-        ExeUnitParams("ALU1", Seq(AluCfg, DivCfg), Seq(IntWB(port = 1, 0)), Seq(Seq(IntRD(2, 0)), Seq(IntRD(3, 0))), true, 2),
-        ExeUnitParams("BJU1", Seq(BrhCfg, NJmpCfg), Seq(), Seq(Seq(IntRD(3, 1)), Seq(IntRD(9, 2))))
-      ), numEntries = 18, numEnq = 2, numComp = 10),
-      IssueBlockParams(Seq(
-        ExeUnitParams(
-          "ALU2",
-          Seq(AluCfg, I2fCfg),
-          Seq(IntWB(port = 2, 0), FpWB(port = 0, 1)),
-          Seq(Seq(IntRD(4, 0)), Seq(IntRD(5, 0))),
-          true,
-          2,
-        ),
-        ExeUnitParams("BJU2", Seq(BrhCfg, NJmpCfg), Seq(), Seq(Seq(IntRD(5, 1)), Seq(IntRD(11, 2))))
-      ), numEntries = 18, numEnq = 2, numComp = 10),
-      IssueBlockParams(Seq(
-        ExeUnitParams(
-          "ALU3",
-          Seq(AluCfg, BkuCfg, VSetCfg),
-          Seq(IntWB(port = 3, 0)),
-          Seq(Seq(IntRD(6, 0)), Seq(IntRD(7, 1))),
-          true,
-          2,
-          vlRD = VlRD(9, 0),
-          vlWB = VlWB(port = intSchdVlWbPort, 0),
-        )
-      ), numEntries = IssueQueueSize, numEnq = 2, numComp = IssueQueueCompEntrySize),
-      IssueBlockParams(Seq(
-        ExeUnitParams("ALU4", Seq(AluCfg, MulCfg), Seq(IntWB(port = 4, 0)), Seq(Seq(IntRD(8, 0)), Seq(IntRD(9, 1))), true, 2)
-      ), numEntries = IssueQueueSize, numEnq = 2, numComp = IssueQueueCompEntrySize),
-      IssueBlockParams(Seq(
-        ExeUnitParams("ALU5", Seq(AluCfg, MulCfg), Seq(IntWB(port = 5, 0)), Seq(Seq(IntRD(10, 0)), Seq(IntRD(11, 1))), true, 2)
-      ), numEntries = IssueQueueSize, numEnq = 2, numComp = IssueQueueCompEntrySize),
-      IssueBlockParams(Seq(
-        ExeUnitParams(
-          "LDU0",
-          Seq(LduCfg),
-          Seq(IntWB(6, 0), FpWB(4, 0), VfWB(0, 0)),
-          Seq(Seq(IntRD(7, 0))),
-          true,
-          2,
-          vlRD = VlRD(4, 0),
-          v0WB = V0WB(4, 0),
-          v0RD = V0RD(4, 0),
-        ),
-      ), numEntries = 20, numEnq = 2, numComp = 12),
-      IssueBlockParams(Seq(
-        ExeUnitParams(
-          "LDU1",
-          Seq(LduCfg),
-          Seq(IntWB(7, 0), FpWB(5, 0), VfWB(1, 0)),
-          Seq(Seq(IntRD(9, 0))),
-          true,
-          2,
-          vlRD = VlRD(5, 0),
-          v0WB = V0WB(5, 0),
-          v0RD = V0RD(5, 0),
-        ),
-      ), numEntries = 20, numEnq = 2, numComp = 12),
-      IssueBlockParams(Seq(
-        ExeUnitParams(
-          "LDU2",
-          Seq(LduCfg),
-          Seq(IntWB(8, 0), FpWB(6, 0), VfWB(2, 0)),
-          Seq(Seq(IntRD(11, 0))),
-          true,
-          2,
-          vlRD = VlRD(6, 0),
-          v0WB = V0WB(6, 0),
-          v0RD = V0RD(6, 0),
-        ),
-      ), numEntries = 20, numEnq = 2, numComp = 12),
-      IssueBlockParams(Seq(
-        ExeUnitParams(
-          "STA0",
-          Seq(StaCfg, MouCfg),
-          Seq(FakeIntWB()),
-          Seq(Seq(IntRD(6, 1))),
-          vlRD = VlRD(7, 0),
-          v0RD = V0RD(7, 0),
-        ),
-      ), numEntries = 16, numEnq = 2, numComp = 12),
-      IssueBlockParams(Seq(
-        ExeUnitParams(
-          "STA1",
-          Seq(StaCfg, MouCfg),
-          Seq(FakeIntWB()),
-          Seq(Seq(IntRD(8, 1))),
-          vlRD = VlRD(8, 0),
-          v0RD = V0RD(8, 0),
-        ),
-      ), numEntries = 16, numEnq = 2, numComp = 12),
-      IssueBlockParams(Seq(
-        ExeUnitParams("STD0", Seq(StdCfg, MoudCfg), Seq(), Seq(Seq(IntRD(0, 1), FpRD(12, 0)))),
-      ), numEntries = 16, numEnq = 2, numComp = 12),
-      IssueBlockParams(Seq(
-        ExeUnitParams("STD1", Seq(StdCfg, MoudCfg), Seq(), Seq(Seq(IntRD(2, 1), FpRD(13, 0)))),
-      ), numEntries = 16, numEnq = 2, numComp = 12),
+      IssueBlockParams(Seq(alu0, bju0), numEntries = 18, numEnq = 2, numComp = 10),
+      IssueBlockParams(Seq(alu1, bju1), numEntries = 18, numEnq = 2, numComp = 10),
+      IssueBlockParams(Seq(alu2, bju2), numEntries = 18, numEnq = 2, numComp = 10),
+      IssueBlockParams(Seq(alu3), numEntries = IssueQueueSize, numEnq = 2, numComp = IssueQueueCompEntrySize),
+      IssueBlockParams(Seq(alu4), numEntries = IssueQueueSize, numEnq = 2, numComp = IssueQueueCompEntrySize),
+      IssueBlockParams(Seq(alu5), numEntries = IssueQueueSize, numEnq = 2, numComp = IssueQueueCompEntrySize),
+      IssueBlockParams(Seq(ldu0), numEntries = 20, numEnq = 2, numComp = 12),
+      IssueBlockParams(Seq(ldu1), numEntries = 20, numEnq = 2, numComp = 12),
+      IssueBlockParams(Seq(ldu2), numEntries = 20, numEnq = 2, numComp = 12),
+      IssueBlockParams(Seq(sta0), numEntries = 16, numEnq = 2, numComp = 12),
+      IssueBlockParams(Seq(sta1), numEntries = 16, numEnq = 2, numComp = 12),
+      IssueBlockParams(Seq(std0), numEntries = 16, numEnq = 2, numComp = 12),
+      IssueBlockParams(Seq(std1), numEntries = 16, numEnq = 2, numComp = 12),
     ),
       numPregs = intPreg.numEntries,
       numDeqOutside = 0,
@@ -441,26 +428,12 @@ case class XSCoreParameters
   }
 
   val fpSchdParams = {
-    implicit val schdType: SchedulerType = FpScheduler()
+    import fpExu._
     SchdBlockParams(Seq(
-      // FcmpCfg and FcvtCfg must be in the same ExuUnit because they both need to write to the integer register file.
-      IssueBlockParams(Seq(
-        ExeUnitParams(
-          "FEX0",
-          Seq(FaluCfg, FmulCfg, FcvtCfg, FcmpCfg),
-          Seq(FpWB(port = 0, 0), IntWB(port = 3, 1)),
-          Seq(Seq(FpRD(0, 0)), Seq(FpRD(1, 0)), Seq(FpRD(2, 0))),
-        ),
-      ), numEntries = 20, numEnq = 2, numComp = 18),
-      IssueBlockParams(Seq(
-        ExeUnitParams("FEX1", Seq(FaluCfg, FmulCfg, FdivCfg), Seq(FpWB(port = 1, 0)), Seq(Seq(FpRD(3, 0)), Seq(FpRD(4, 0)), Seq(FpRD(5, 0)))),
-      ), numEntries = 20, numEnq = 2, numComp = 18),
-      IssueBlockParams(Seq(
-        ExeUnitParams("FEX2", Seq(FaluCfg, FmulCfg, FdivCfg), Seq(FpWB(port = 2, 0)), Seq(Seq(FpRD(6, 0)), Seq(FpRD(7, 0)), Seq(FpRD(8, 0)))),
-      ), numEntries = 20, numEnq = 2, numComp = 18),
-      IssueBlockParams(Seq(
-        ExeUnitParams("FEX3", Seq(FaluCfg, FmulCfg), Seq(FpWB(port = 3, 0)), Seq(Seq(FpRD(9, 0)), Seq(FpRD(10, 0)), Seq(FpRD(11, 0)))),
-      ), numEntries = 20, numEnq = 2, numComp = 18),
+      IssueBlockParams(Seq(fex0), numEntries = 20, numEnq = 2, numComp = 18),
+      IssueBlockParams(Seq(fex1), numEntries = 20, numEnq = 2, numComp = 18),
+      IssueBlockParams(Seq(fex2), numEntries = 20, numEnq = 2, numComp = 18),
+      IssueBlockParams(Seq(fex3), numEntries = 20, numEnq = 2, numComp = 18),
     ),
       numPregs = fpPreg.numEntries,
       numDeqOutside = 0,
@@ -470,68 +443,14 @@ case class XSCoreParameters
   }
 
   val vecSchdParams = {
-    implicit val schdType: SchedulerType = VecScheduler()
+    import vecExu._
     SchdBlockParams(Seq(
-      IssueBlockParams(Seq(
-        ExeUnitParams(
-          "VFEX0",
-          Seq(VialuCfg, VimacCfg, VmoveCfg, VfcvtCfg, VfmacCfg),
-          Seq(VfWB(port = 3, 0), IntWB(port = 4, 1), FpWB(port = 6, 0)),
-          Seq(Seq(VfRD(0, 0), FpRD(12, 1)), Seq(VfRD(1, 0)), Seq(VfRD(2, 0))),
-          vlRD = VlRD(0, 0),
-          v0WB = V0WB(0, 0),
-          v0RD = V0RD(0, 0),
-        ),
-      ), numEntries = 16, numEnq = 2, numComp = 14),
-      IssueBlockParams(Seq(
-        ExeUnitParams(
-          "VFEX1",
-          Seq(VialuCfg, VidivCfg, VfmacCfg, VfdivCfg),
-          Seq(VfWB(port = 4, 0)),
-          Seq(Seq(VfRD(3, 0), FpRD(13, 1)), Seq(VfRD(4, 0)), Seq(VfRD(5, 0))),
-          vlRD = VlRD(1, 0),
-          v0WB = V0WB(1, 0),
-          v0RD = V0RD(1, 0),
-        ),
-      ), numEntries = 16, numEnq = 2, numComp = 14),
-      IssueBlockParams(Seq(
-        ExeUnitParams(
-          "VFEX2",
-          Seq(VialuCfg),
-          Seq(VfWB(port = 5, 0)),
-          Seq(Seq(VfRD(6, 0)), Seq(VfRD(7, 0)), Seq(VfRD(8, 0))),
-          vlRD = VlRD(2, 0),
-          v0WB = V0WB(2, 0),
-          v0RD = V0RD(2, 0),
-        ),
-      ), numEntries = 16, numEnq = 2, numComp = 14),
-      IssueBlockParams(Seq(
-        ExeUnitParams(
-          "VFEX3",
-          Seq(VialuCfg),
-          Seq(VfWB(port = 6, 0)),
-          Seq(Seq(VfRD(9, 0)), Seq(VfRD(10, 0)), Seq(VfRD(11, 0))),
-          vlRD = VlRD(3, 0),
-          v0WB = V0WB(3, 0),
-          v0RD = V0RD(3, 0),
-        ),
-      ), numEntries = 16, numEnq = 2, numComp = 14),
-      IssueBlockParams(Seq(
-        ExeUnitParams(
-          "VSTD0",
-          Seq(VStdCfg),
-          Seq(),
-          Seq(Seq(VfRD(12, 0))),
-        )
-      ), numEntries = 16, numEnq = 2, numComp = 14),
-      IssueBlockParams(Seq(
-        ExeUnitParams(
-          "VSTD1",
-          Seq(VStdCfg),
-          Seq(),
-          Seq(Seq(VfRD(13, 0))),
-        )
-      ), numEntries = 16, numEnq = 2, numComp = 14),
+      IssueBlockParams(Seq(vfex0), numEntries = 16, numEnq = 2, numComp = 14),
+      IssueBlockParams(Seq(vfex1), numEntries = 16, numEnq = 2, numComp = 14),
+      IssueBlockParams(Seq(vfex2), numEntries = 16, numEnq = 2, numComp = 14),
+      IssueBlockParams(Seq(vfex3), numEntries = 16, numEnq = 2, numComp = 14),
+      IssueBlockParams(Seq(vstd0), numEntries = 16, numEnq = 2, numComp = 14),
+      IssueBlockParams(Seq(vstd1), numEntries = 16, numEnq = 2, numComp = 14),
     ),
       numPregs = vfPreg.numEntries,
       numDeqOutside = 0,
